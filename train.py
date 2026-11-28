@@ -248,11 +248,17 @@ if wandb_log and master_process:
 
 # training loop
 X, Y = get_batch('train') # fetch the very first batch
-t0 = time.time()
+# t0 = time.time()
 local_iter_num = 0 # number of iterations in the lifetime of this process
 raw_model = model.module if ddp else model # unwrap DDP container if needed
 running_mfu = -1.0
 while True:
+
+    if iter_num == 30:
+        torch.cuda.synchronize()
+        if ddp:
+            torch.distributed.barrier()
+        benchmark_t0 = time.perf_counter()
 
     # determine and set the learning rate for this iteration
     lr = get_lr(iter_num) if decay_lr else learning_rate
@@ -313,18 +319,41 @@ while True:
     # flush the gradients as soon as we can, no need for this memory anymore
     optimizer.zero_grad(set_to_none=True)
 
+    # iter 30~129
+    if iter_num == 129:
+        torch.cuda.synchronize()
+        benchmark_time = time.perf_counter() - benchmark_t0
+
+        if ddp:
+            time_tensor = torch.tensor(benchmark_time, dtype=torch.float64, device=device,)
+            torch.distributed.all_reduce(time_tensor, op=torch.distributed.ReduceOp.MAX,)
+            benchmark_time = time_tensor.item()
+
+        if master_process:
+            measured_steps = 100
+            measured_tokens = measured_steps * tokens_per_iter
+            num_sequences = measured_tokens // block_size
+
+            mfu = raw_model.estimate_mfu(num_sequences, benchmark_time, 835e12, ddp_world_size)
+
+            print(f"measured_steps={measured_steps}, "
+                f"mean_step_ms={benchmark_time / measured_steps * 1000:.3f}, "
+                f"tokens_per_s={measured_tokens / benchmark_time:.1f}",
+                f"mfu={mfu * 100:.2f}%",
+            )
+
     # timing and logging
-    t1 = time.time()
-    dt = t1 - t0
-    t0 = t1
-    if iter_num % log_interval == 0 and master_process:
-        # get loss as float. note: this is a CPU-GPU sync point
-        # scale up to undo the division above, approximating the true total loss (exact would have been a sum)
-        lossf = loss.item() * gradient_accumulation_steps
-        if local_iter_num >= 5: # let the training loop settle a bit
-            mfu = raw_model.estimate_mfu(batch_size * gradient_accumulation_steps, dt)
-            running_mfu = mfu if running_mfu == -1.0 else 0.9*running_mfu + 0.1*mfu
-        print(f"iter {iter_num}: loss {lossf:.4f}, time {dt*1000:.2f}ms, mfu {running_mfu*100:.2f}%")
+    # t1 = time.time()
+    # dt = t1 - t0
+    # t0 = t1
+    # if iter_num % log_interval == 0 and master_process:
+    #     # get loss as float. note: this is a CPU-GPU sync point
+    #     # scale up to undo the division above, approximating the true total loss (exact would have been a sum)
+    #     lossf = loss.item() * gradient_accumulation_steps
+    #     if local_iter_num >= 5: # let the training loop settle a bit
+    #         mfu = raw_model.estimate_mfu(batch_size * gradient_accumulation_steps, dt)
+    #         running_mfu = mfu if running_mfu == -1.0 else 0.9*running_mfu + 0.1*mfu
+    #     print(f"iter {iter_num}: loss {lossf:.4f}, time {dt*1000:.2f}ms, mfu {running_mfu*100:.2f}%")
     iter_num += 1
     local_iter_num += 1
 
