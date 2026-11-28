@@ -1,6 +1,6 @@
 """
 This training script can be run both on a single gpu in debug mode,
-and also in a larger training run with distributed data parallel (ddp).
+and also with distributed data parallel (DDP) or tensor parallel (TP).
 
 To run on a single GPU, example:
 $ python train.py --batch_size=32 --compile=False
@@ -28,6 +28,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.distributed import init_process_group, destroy_process_group
 
 from model import GPTConfig, GPT
+from utils.tensor_parallel import convert_to_tp, clip_grad_norm_tp_
 
 # -----------------------------------------------------------------------------
 # default config values designed to train a gpt2 (124M) on OpenWebText
@@ -57,6 +58,8 @@ bias = False # do we use bias inside LayerNorm and Linear layers?
 # adamw optimizer
 learning_rate = 6e-4 # max learning rate
 max_iters = 600000 # total number of training iterations
+benchmark_warmup_iters = 30
+benchmark_iters = 100
 weight_decay = 1e-1
 beta1 = 0.9
 beta2 = 0.95
@@ -66,7 +69,8 @@ decay_lr = True # whether to decay the learning rate
 warmup_iters = 2000 # how many steps to warm up for
 lr_decay_iters = 600000 # should be ~= max_iters per Chinchilla
 min_lr = 6e-5 # minimum learning rate, should be ~= learning_rate/10 per Chinchilla
-# DDP settings
+# distributed settings
+parallelism = 'ddp' # torchrun mode: 'ddp' or 'tp'
 backend = 'nccl' # 'nccl', 'gloo', etc.
 # system
 device = 'cuda' # examples: 'cpu', 'cuda', 'cuda:0', 'cuda:1' etc., or try 'mps' on macbooks
@@ -79,26 +83,28 @@ config = {k: globals()[k] for k in config_keys} # will be useful for logging
 # -----------------------------------------------------------------------------
 
 # various inits, derived attributes, I/O setup
-ddp = int(os.environ.get('RANK', -1)) != -1 # is this a ddp run?
-if ddp:
+distributed = int(os.environ.get('RANK', -1)) != -1
+tp = distributed and parallelism == 'tp'
+ddp = distributed and parallelism == 'ddp'
+if distributed:
+    rank = int(os.environ['RANK'])
+    local_rank = int(os.environ['LOCAL_RANK'])
+    world_size = int(os.environ['WORLD_SIZE'])
+    if device.startswith('cuda'):
+        device = f'cuda:{local_rank}'
+        torch.cuda.set_device(device)
     init_process_group(backend=backend)
-    ddp_rank = int(os.environ['RANK'])
-    ddp_local_rank = int(os.environ['LOCAL_RANK'])
-    ddp_world_size = int(os.environ['WORLD_SIZE'])
-    device = f'cuda:{ddp_local_rank}'
-    torch.cuda.set_device(device)
-    master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
-    seed_offset = ddp_rank # each process gets a different seed
-    # world_size number of processes will be training simultaneously, so we can scale
-    # down the desired gradient accumulation iterations per process proportionally
-    assert gradient_accumulation_steps % ddp_world_size == 0
-    gradient_accumulation_steps //= ddp_world_size
 else:
-    # if not ddp, we are running on a single gpu, and one process
-    master_process = True
-    seed_offset = 0
-    ddp_world_size = 1
-tokens_per_iter = gradient_accumulation_steps * ddp_world_size * batch_size * block_size
+    rank, local_rank, world_size = 0, 0, 1
+tp_group = torch.distributed.group.WORLD if tp else None
+dp_size = world_size if ddp else 1
+tp_size = world_size if tp else 1
+master_process = rank == 0
+seed_offset = rank if ddp else 0
+assert gradient_accumulation_steps % dp_size == 0
+gradient_accumulation_steps //= dp_size
+tokens_per_iter = gradient_accumulation_steps * dp_size * batch_size * block_size
+print(f"parallelism={parallelism if distributed else 'single'}")
 print(f"tokens per iteration will be: {tokens_per_iter:,}")
 
 if master_process:
@@ -113,7 +119,7 @@ ctx = nullcontext() if device_type == 'cpu' else torch.amp.autocast(device_type=
 
 # poor man's data loader
 data_dir = os.path.join('data', dataset)
-def get_batch(split):
+def get_local_batch(split):
     # We recreate np.memmap every batch to avoid a memory leak, as per
     # https://stackoverflow.com/questions/45132940/numpy-memmap-memory-usage-want-to-iterate-once/61472122#61472122
     if split == 'train':
@@ -128,6 +134,19 @@ def get_batch(split):
         x, y = x.pin_memory().to(device, non_blocking=True), y.pin_memory().to(device, non_blocking=True)
     else:
         x, y = x.to(device), y.to(device)
+    return x, y
+
+def get_batch(split):
+    if not tp:
+        return get_local_batch(split)
+    # every TP rank processes the same sequences
+    if master_process:
+        x, y = get_local_batch(split)
+    else:
+        x = torch.empty((batch_size, block_size), dtype=torch.long, device=device)
+        y = torch.empty_like(x)
+    torch.distributed.broadcast(x, src=0, group=tp_group)
+    torch.distributed.broadcast(y, src=0, group=tp_group)
     return x, y
 
 # init these up here, can override if init_from='resume' (i.e. from a checkpoint)
@@ -190,6 +209,12 @@ elif init_from.startswith('gpt2'):
 if block_size < model.config.block_size:
     model.crop_block_size(block_size)
     model_args['block_size'] = block_size # so that the checkpoint will have the right value
+# record the logical model size 
+logical_num_params = model.get_num_params()
+if tp:
+    model = convert_to_tp(model, tp_group)
+    print(f"rank={rank}, logical_params={logical_num_params}, "
+          f"local_params={sum(p.numel() for p in model.parameters())}, ")
 model.to(device)
 
 # initialize a GradScaler. If enabled=False scaler is a no-op
@@ -209,7 +234,7 @@ if compile:
 
 # wrap model into DDP container
 if ddp:
-    model = DDP(model, device_ids=[ddp_local_rank])
+    model = DDP(model, device_ids=[local_rank] if device_type == 'cuda' else None)
 
 # helps estimate an arbitrarily accurate loss over either split using many batches
 @torch.no_grad()
@@ -221,7 +246,9 @@ def estimate_loss():
         for k in range(eval_iters):
             X, Y = get_batch(split)
             with ctx:
-                logits, loss = model(X, Y)
+                # ddp evaluation runs only on rank 0
+                # tp evaluation runs on all ranks
+                logits, loss = raw_model(X, Y)
             losses[k] = loss.item()
         out[split] = losses.mean()
     model.train()
@@ -254,9 +281,9 @@ raw_model = model.module if ddp else model # unwrap DDP container if needed
 running_mfu = -1.0
 while True:
 
-    if iter_num == 30:
+    if iter_num == benchmark_warmup_iters:
         torch.cuda.synchronize()
-        if ddp:
+        if distributed:
             torch.distributed.barrier()
         torch.cuda.reset_peak_memory_stats()
         benchmark_t0 = time.perf_counter()
@@ -267,10 +294,11 @@ while True:
         param_group['lr'] = lr
 
     # evaluate the loss on train/val sets and write checkpoints
-    if iter_num % eval_interval == 0 and master_process:
+    if iter_num % eval_interval == 0 and (master_process or tp):
         losses = estimate_loss()
-        print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
-        if wandb_log:
+        if master_process:
+            print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
+        if wandb_log and master_process:
             wandb.log({
                 "iter": iter_num,
                 "train/loss": losses['train'],
@@ -280,7 +308,7 @@ while True:
             })
         if losses['val'] < best_val_loss or always_save_checkpoint:
             best_val_loss = losses['val']
-            if iter_num > 0:
+            if iter_num > 0 and master_process and not tp:
                 checkpoint = {
                     'model': raw_model.state_dict(),
                     'optimizer': optimizer.state_dict(),
@@ -313,30 +341,31 @@ while True:
     # clip the gradient
     if grad_clip != 0.0:
         scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        if tp:
+            clip_grad_norm_tp_(model, grad_clip, tp_group)
+        else:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
     # step the optimizer and scaler if training in fp16
     scaler.step(optimizer)
     scaler.update()
     # flush the gradients as soon as we can, no need for this memory anymore
     optimizer.zero_grad(set_to_none=True)
 
-    # iter 30~129
-    if iter_num == 129:
-        torch.cuda.synchronize()
+    if iter_num == benchmark_warmup_iters + benchmark_iters - 1:
+        if device_type == 'cuda':
+            torch.cuda.synchronize()
         benchmark_time = time.perf_counter() - benchmark_t0
 
-        peak_allocated  = torch.cuda.max_memory_allocated()
-        peak_reserved = torch.cuda.max_memory_reserved()
+        peak_allocated = torch.cuda.max_memory_allocated() if device_type == 'cuda' else float('nan')
+        peak_reserved = torch.cuda.max_memory_reserved() if device_type == 'cuda' else float('nan')
 
         last_loss = loss.detach().float().item() * gradient_accumulation_steps
 
 
-        if ddp:
+        if distributed:
             time_tensor = torch.tensor(benchmark_time, dtype=torch.float64, device=device,)
             torch.distributed.all_reduce(time_tensor, op=torch.distributed.ReduceOp.MAX,)
             benchmark_time = time_tensor.item()
-
-        rank = ddp_rank if ddp else 0
 
         print(f"memory_rank={rank}, "
             f"peak_allocated_GiB={peak_allocated / 2**30:.3f}, "
@@ -346,11 +375,11 @@ while True:
         )
 
         if master_process:
-            measured_steps = 100
+            measured_steps = benchmark_iters
             measured_tokens = measured_steps * tokens_per_iter
             num_sequences = measured_tokens // block_size
 
-            mfu = raw_model.estimate_mfu(num_sequences, benchmark_time, 835e12, ddp_world_size)
+            mfu = raw_model.estimate_mfu(num_sequences, benchmark_time, 835e12, world_size, num_params=logical_num_params,) if device_type == 'cuda' else float('nan')
 
             print(f"measured_steps={measured_steps}, "
                 f"mean_step_ms={benchmark_time / measured_steps * 1000:.3f}, "
@@ -377,5 +406,5 @@ while True:
     if iter_num > max_iters:
         break
 
-if ddp:
+if distributed:
     destroy_process_group()
