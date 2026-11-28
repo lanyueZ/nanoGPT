@@ -258,6 +258,7 @@ while True:
         torch.cuda.synchronize()
         if ddp:
             torch.distributed.barrier()
+        torch.cuda.reset_peak_memory_stats()
         benchmark_t0 = time.perf_counter()
 
     # determine and set the learning rate for this iteration
@@ -324,10 +325,25 @@ while True:
         torch.cuda.synchronize()
         benchmark_time = time.perf_counter() - benchmark_t0
 
+        peak_allocated  = torch.cuda.max_memory_allocated()
+        peak_reserved = torch.cuda.max_memory_reserved()
+
+        last_loss = loss.detach().float().item() * gradient_accumulation_steps
+
+
         if ddp:
             time_tensor = torch.tensor(benchmark_time, dtype=torch.float64, device=device,)
             torch.distributed.all_reduce(time_tensor, op=torch.distributed.ReduceOp.MAX,)
             benchmark_time = time_tensor.item()
+
+        rank = ddp_rank if ddp else 0
+
+        print(f"memory_rank={rank}, "
+            f"peak_allocated_GiB={peak_allocated / 2**30:.3f}, "
+            f"peak_reserved_GiB={peak_reserved / 2**30:.3f}, "
+            f"last_microbatch_loss={last_loss:.4f}, ",
+            flush=True,
+        )
 
         if master_process:
             measured_steps = 100
