@@ -1,7 +1,7 @@
 # Two-GPU DDP baseline
 # CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc_per_node=2 train.py config/train_ddp_shakespeare.py
 
-out_dir = 'out-ddp-shakespeare-124m'
+out_dir = 'out-ddp-shakespeare-1.31B'
 init_from = 'scratch'
 eval_only = False
 eval_interval = 100000
@@ -18,9 +18,9 @@ batch_size = 4
 gradient_accumulation_steps = 32
 block_size = 1024
 
-n_layer = 12
-n_head = 12
-n_embd = 768
+n_layer = 24
+n_head = 16
+n_embd = 2048
 dropout = 0.0
 bias = False
 
