@@ -1,0 +1,110 @@
+Overriding config with config/train_ddp_shakespeare.py:
+# Two-GPU DDP baseline
+# CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc_per_node=2 train.py config/train_ddp_shakespeare.py
+
+out_dir = 'out-ddp-shakespeare-124m'
+init_from = 'scratch'
+eval_only = False
+eval_interval = 100000
+eval_iters = 5
+log_interval = 1
+always_save_checkpoint = False
+
+wandb_log = False
+wandb_project = 'shakespeare-baselines'
+wandb_run_name = 'ddp-2gpu'
+
+dataset = 'shakespeare'
+batch_size = 4
+gradient_accumulation_steps = 32
+block_size = 1024
+
+n_layer = 12
+n_head = 12
+n_embd = 768
+dropout = 0.0
+bias = False
+
+learning_rate = 3e-4
+max_iters = 129 # iter 0 ~ iter 29 for warmup, left for measurement
+weight_decay = 0.1
+beta1 = 0.9
+beta2 = 0.95
+grad_clip = 1.0
+decay_lr = False
+warmup_iters = 100
+lr_decay_iters = 5000
+min_lr = 1e-4
+
+device = 'cuda'
+dtype = 'bfloat16'
+backend = 'nccl'
+compile = False
+
+Overriding config with config/train_ddp_shakespeare.py:
+# Two-GPU DDP baseline
+# CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc_per_node=2 train.py config/train_ddp_shakespeare.py
+
+out_dir = 'out-ddp-shakespeare-124m'
+init_from = 'scratch'
+eval_only = False
+eval_interval = 100000
+eval_iters = 5
+log_interval = 1
+always_save_checkpoint = False
+
+wandb_log = False
+wandb_project = 'shakespeare-baselines'
+wandb_run_name = 'ddp-2gpu'
+
+dataset = 'shakespeare'
+batch_size = 4
+gradient_accumulation_steps = 32
+block_size = 1024
+
+n_layer = 12
+n_head = 12
+n_embd = 768
+dropout = 0.0
+bias = False
+
+learning_rate = 3e-4
+max_iters = 129 # iter 0 ~ iter 29 for warmup, left for measurement
+weight_decay = 0.1
+beta1 = 0.9
+beta2 = 0.95
+grad_clip = 1.0
+decay_lr = False
+warmup_iters = 100
+lr_decay_iters = 5000
+min_lr = 1e-4
+
+device = 'cuda'
+dtype = 'bfloat16'
+backend = 'nccl'
+compile = False
+
+tokens per iteration will be: 131,072
+tokens per iteration will be: 131,072
+Initializing a new model from scratch
+defaulting to vocab_size of GPT-2 to 50304 (50257 rounded up for efficiency)
+Initializing a new model from scratch
+defaulting to vocab_size of GPT-2 to 50304 (50257 rounded up for efficiency)
+number of parameters: 123.59M
+number of parameters: 123.59M
+/home/zly/nanoGPT/train.py:196: FutureWarning: `torch.cuda.amp.GradScaler(args...)` is deprecated. Please use `torch.amp.GradScaler('cuda', args...)` instead.
+  scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
+num decayed parameter tensors: 50, with 124,354,560 parameters
+num non-decayed parameter tensors: 25, with 19,200 parameters
+/home/zly/nanoGPT/train.py:196: FutureWarning: `torch.cuda.amp.GradScaler(args...)` is deprecated. Please use `torch.amp.GradScaler('cuda', args...)` instead.
+  scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
+num decayed parameter tensors: 50, with 124,354,560 parameters
+num non-decayed parameter tensors: 25, with 19,200 parameters
+using fused AdamW: True
+using fused AdamW: True
+step 0: train loss 10.9992, val loss 11.0067
+/home/zly/.venvs/nanogpt/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+memory_rank=0, peak_allocated_GiB=6.216, peak_reserved_GiB=6.826, last_microbatch_loss=4.6868, memory_rank=1, peak_allocated_GiB=6.216, peak_reserved_GiB=7.170, last_microbatch_loss=4.6518, 
+
+measured_steps=100, mean_step_ms=267.235, tokens_per_s=490474.6 mfu=25.10%
