@@ -1,0 +1,112 @@
+Overriding config with config/train_pp_shakespeare.py:
+# two-stage GPipe, 124M
+# 6 + 6 Transformer blocks, DP=1
+# CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc_per_node=2 train.py config/train_pp_shakespeare.py
+
+out_dir = 'out-pp-shakespeare-124m'
+init_from = 'scratch'
+parallelism = 'pp'
+pp_split_layer = 6
+pp_recompute = True 
+
+eval_only = False
+eval_interval = 100000
+eval_iters = 5
+always_save_checkpoint = False
+wandb_log = False
+
+dataset = 'shakespeare'
+batch_size = 4
+gradient_accumulation_steps = 32 
+block_size = 1024
+n_layer = 12
+n_head = 12
+n_embd = 768
+dropout = 0.0
+bias = False
+
+learning_rate = 3e-4
+decay_lr = False
+weight_decay = 0.1
+beta1 = 0.9
+beta2 = 0.95
+grad_clip = 1.0
+max_iters = 129
+benchmark_warmup_iters = 30
+benchmark_iters = 100
+
+device = 'cuda'
+dtype = 'bfloat16'
+backend = 'nccl'
+compile = False
+
+Overriding config with config/train_pp_shakespeare.py:
+# two-stage GPipe, 124M
+# 6 + 6 Transformer blocks, DP=1
+# CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc_per_node=2 train.py config/train_pp_shakespeare.py
+
+out_dir = 'out-pp-shakespeare-124m'
+init_from = 'scratch'
+parallelism = 'pp'
+pp_split_layer = 6
+pp_recompute = True 
+
+eval_only = False
+eval_interval = 100000
+eval_iters = 5
+always_save_checkpoint = False
+wandb_log = False
+
+dataset = 'shakespeare'
+batch_size = 4
+gradient_accumulation_steps = 32 
+block_size = 1024
+n_layer = 12
+n_head = 12
+n_embd = 768
+dropout = 0.0
+bias = False
+
+learning_rate = 3e-4
+decay_lr = False
+weight_decay = 0.1
+beta1 = 0.9
+beta2 = 0.95
+grad_clip = 1.0
+max_iters = 129
+benchmark_warmup_iters = 30
+benchmark_iters = 100
+
+device = 'cuda'
+dtype = 'bfloat16'
+backend = 'nccl'
+compile = False
+
+parallelism=ppparallelism=pp
+tokens per iteration will be: 131,072
+
+tokens per iteration will be: 131,072
+Initializing a new model from scratch
+defaulting to vocab_size of GPT-2 to 50304 (50257 rounded up for efficiency)
+Initializing a new model from scratch
+defaulting to vocab_size of GPT-2 to 50304 (50257 rounded up for efficiency)
+number of parameters: 123.59M
+number of parameters: 123.59M
+pp_rank=1, split_layer=6, recompute=True, parameter_dtype=torch.float32, logical_params=123587328, local_params=81110784
+/home/zly/nanoGPT/train.py:224: FutureWarning: `torch.cuda.amp.GradScaler(args...)` is deprecated. Please use `torch.amp.GradScaler('cuda', args...)` instead.
+  scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
+num decayed parameter tensors: 25, with 81,100,800 parameters
+num non-decayed parameter tensors: 13, with 9,984 parameters
+pp_rank=0, split_layer=6, recompute=True, parameter_dtype=torch.float32, logical_params=123587328, local_params=81896448
+/home/zly/nanoGPT/train.py:224: FutureWarning: `torch.cuda.amp.GradScaler(args...)` is deprecated. Please use `torch.amp.GradScaler('cuda', args...)` instead.
+  scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
+num decayed parameter tensors: 26, with 81,887,232 parameters
+num non-decayed parameter tensors: 12, with 9,216 parameters
+using fused AdamW: True
+using fused AdamW: True
+step 0: train loss 10.9976, val loss 11.0037
+/home/zly/.venvs/nanogpt/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+memory_rank=0, peak_allocated_GiB=2.422, peak_reserved_GiB=2.664, last_microbatch_loss=N/A, 
+measured_steps=100, mean_step_ms=510.949, tokens_per_s=256526.4 mfu=13.13%
+memory_rank=1, peak_allocated_GiB=4.369, peak_reserved_GiB=5.213, last_microbatch_loss=4.6728, 
