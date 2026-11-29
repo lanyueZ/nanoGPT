@@ -1,0 +1,45 @@
+Overriding config with config/train_zero2_shakespeare_1_31b.py:
+# two-GPU ZeRO-2
+# FP32 for parameters, gradients and AdamW states, BF16 autocast.
+exec(open('config/train_zero2_shakespeare.py').read())
+out_dir = 'out-zero2-shakespeare-1.31b'
+n_layer = 24
+n_head = 16
+n_embd = 2048
+
+Overriding config with config/train_zero2_shakespeare_1_31b.py:
+# two-GPU ZeRO-2
+# FP32 for parameters, gradients and AdamW states, BF16 autocast.
+exec(open('config/train_zero2_shakespeare.py').read())
+out_dir = 'out-zero2-shakespeare-1.31b'
+n_layer = 24
+n_head = 16
+n_embd = 2048
+
+tokens per iteration will be: 131,072
+parallelism=zero2
+Initializing a new model from scratch
+defaulting to vocab_size of GPT-2 to 50304 (50257 rounded up for efficiency)
+tokens per iteration will be: 131,072
+parallelism=zero2
+Initializing a new model from scratch
+defaulting to vocab_size of GPT-2 to 50304 (50257 rounded up for efficiency)
+number of parameters: 1311.08M
+number of parameters: 1311.08M
+/home/zly/nanoGPT/train.py:201: FutureWarning: `torch.cuda.amp.GradScaler(args...)` is deprecated. Please use `torch.amp.GradScaler('cuda', args...)` instead.
+  scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
+num decayed parameter tensors: 98, with 1,313,079,296 parameters
+num non-decayed parameter tensors: 49, with 100,352 parameters
+/home/zly/nanoGPT/train.py:201: FutureWarning: `torch.cuda.amp.GradScaler(args...)` is deprecated. Please use `torch.amp.GradScaler('cuda', args...)` instead.
+  scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
+num decayed parameter tensors: 98, with 1,313,079,296 parameters
+num non-decayed parameter tensors: 49, with 100,352 parameters
+using fused AdamW: Trueusing fused AdamW: True
+
+step 0: train loss 11.2676, val loss 11.2553
+/home/zly/.venvs/nanogpt/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+memory_rank=0, peak_allocated_GiB=23.843, peak_reserved_GiB=24.691, last_microbatch_loss=5.2016, memory_rank=1, peak_allocated_GiB=23.843, peak_reserved_GiB=24.691, last_microbatch_loss=4.9039, 
+
+measured_steps=100, mean_step_ms=2464.949, tokens_per_s=53174.3 mfu=26.97%
+exit_code=0
