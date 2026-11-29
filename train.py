@@ -68,7 +68,7 @@ lr_decay_iters = 600000 # should be ~= max_iters per Chinchilla
 min_lr = 6e-5 # minimum learning rate, should be ~= learning_rate/10 per Chinchilla
 # DDP settings
 backend = 'nccl' # 'nccl', 'gloo', etc.
-zero_stage = 0 # 0: single/DDP, 1: optimizer sharding, 2: optimizer and gradient sharding
+zero_stage = 0 # 0: single/DDP, 1: optimizer, 2: + gradients, 3: + parameters
 # system
 device = 'cuda' # examples: 'cpu', 'cuda', 'cuda:0', 'cuda:1' etc., or try 'mps' on macbooks
 dtype = 'bfloat16' if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else 'float16' # 'float32', 'bfloat16', or 'float16', the latter will auto implement a GradScaler
@@ -81,7 +81,7 @@ config = {k: globals()[k] for k in config_keys} # will be useful for logging
 
 # various inits, derived attributes, I/O setup
 distributed = int(os.environ.get('RANK', -1)) != -1
-zero = zero_stage in (1, 2)
+zero = zero_stage in (1, 2, 3)
 ddp = distributed and not zero
 if distributed:
     ddp_rank = int(os.environ['RANK'])
@@ -177,10 +177,14 @@ elif init_from == 'resume':
     # fix the keys of the state dictionary :(
     # honestly no idea how checkpoints sometimes get this prefix, have to debug more
     unwanted_prefix = '_orig_mod.'
-    for k,v in list(state_dict.items()):
-        if k.startswith(unwanted_prefix):
-            state_dict[k[len(unwanted_prefix):]] = state_dict.pop(k)
-    model.load_state_dict(state_dict)
+    if state_dict is not None:
+        for k,v in list(state_dict.items()):
+            if k.startswith(unwanted_prefix):
+                state_dict[k[len(unwanted_prefix):]] = state_dict.pop(k)
+        model.load_state_dict(state_dict)
+    else:
+        # ZeRO-3 model shards are loaded after configure_optimizers shards GPT
+        assert zero_stage == 3, 'resume this sharded checkpoint with zero_stage=3'
     iter_num = checkpoint['iter_num']
     best_val_loss = checkpoint['best_val_loss']
 elif init_from.startswith('gpt2'):
@@ -205,6 +209,8 @@ optimizer = model.configure_optimizers(weight_decay, learning_rate, (beta1, beta
 if init_from == 'resume':
     if zero:
         optimizer.load_state_dict(torch.load(os.path.join(out_dir, f'optimizer-rank{ddp_rank}.pt'), map_location=device))
+        if zero_stage == 3 and checkpoint['model'] is None:
+            model.load_state_dict(torch.load(os.path.join(out_dir, f'model-rank{ddp_rank}.pt'), map_location=device))
     else:
         optimizer.load_state_dict(checkpoint['optimizer'])
 checkpoint = None # free up memory
@@ -299,10 +305,13 @@ while True:
             if iter_num > 0:
                 if zero:
                     torch.save(optimizer.state_dict(), os.path.join(out_dir, f'optimizer-rank{ddp_rank}.pt'))
+                    if zero_stage == 3:
+                        # state_dict contains local parameter shard
+                        torch.save(raw_model.state_dict(), os.path.join(out_dir, f'model-rank{ddp_rank}.pt'))
                     torch.distributed.barrier()
                 if master_process:
                     checkpoint = {
-                        'model': raw_model.state_dict(),
+                        'model': None if zero_stage == 3 else raw_model.state_dict(),
                         'optimizer': None if zero else optimizer.state_dict(),
                         'model_args': model_args,
                         'iter_num': iter_num,
