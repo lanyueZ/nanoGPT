@@ -68,7 +68,7 @@ lr_decay_iters = 600000 # should be ~= max_iters per Chinchilla
 min_lr = 6e-5 # minimum learning rate, should be ~= learning_rate/10 per Chinchilla
 # DDP settings
 backend = 'nccl' # 'nccl', 'gloo', etc.
-zero_stage = 0 # 0: single/DDP, 1: optimizer state sharding
+zero_stage = 0 # 0: single/DDP, 1: optimizer sharding, 2: optimizer and gradient sharding
 # system
 device = 'cuda' # examples: 'cpu', 'cuda', 'cuda:0', 'cuda:1' etc., or try 'mps' on macbooks
 dtype = 'bfloat16' if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else 'float16' # 'float32', 'bfloat16', or 'float16', the latter will auto implement a GradScaler
@@ -81,8 +81,8 @@ config = {k: globals()[k] for k in config_keys} # will be useful for logging
 
 # various inits, derived attributes, I/O setup
 distributed = int(os.environ.get('RANK', -1)) != -1
-zero1 = zero_stage == 1
-ddp = distributed and not zero1
+zero = zero_stage in (1, 2)
+ddp = distributed and not zero
 if distributed:
     ddp_rank = int(os.environ['RANK'])
     ddp_local_rank = int(os.environ['LOCAL_RANK'])
@@ -104,7 +104,7 @@ else:
     ddp_world_size = 1
 tokens_per_iter = gradient_accumulation_steps * ddp_world_size * batch_size * block_size
 print(f"tokens per iteration will be: {tokens_per_iter:,}")
-print(f"parallelism={'zero1' if zero1 else 'ddp' if ddp else 'single'}")
+print(f"parallelism={'zero' + str(zero_stage) if zero else ('ddp' if ddp else 'single')}")
 
 if master_process:
     os.makedirs(out_dir, exist_ok=True)
@@ -203,7 +203,7 @@ scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
 # optimizer
 optimizer = model.configure_optimizers(weight_decay, learning_rate, (beta1, beta2), device_type, zero_stage)
 if init_from == 'resume':
-    if zero1:
+    if zero:
         optimizer.load_state_dict(torch.load(os.path.join(out_dir, f'optimizer-rank{ddp_rank}.pt'), map_location=device))
     else:
         optimizer.load_state_dict(checkpoint['optimizer'])
@@ -277,9 +277,9 @@ while True:
         param_group['lr'] = lr
 
     # evaluate the loss on train/val sets and write checkpoints
-    if iter_num % eval_interval == 0 and (master_process or zero1):
+    if iter_num % eval_interval == 0 and (master_process or zero):
         losses = estimate_loss()
-        if zero1:
+        if zero:
             values = torch.stack([losses['train'], losses['val']]).to(device)
             torch.distributed.all_reduce(values)
             values /= ddp_world_size
@@ -297,13 +297,13 @@ while True:
         if losses['val'] < best_val_loss or always_save_checkpoint:
             best_val_loss = losses['val']
             if iter_num > 0:
-                if zero1:
+                if zero:
                     torch.save(optimizer.state_dict(), os.path.join(out_dir, f'optimizer-rank{ddp_rank}.pt'))
                     torch.distributed.barrier()
                 if master_process:
                     checkpoint = {
                         'model': raw_model.state_dict(),
-                        'optimizer': None if zero1 else optimizer.state_dict(),
+                        'optimizer': None if zero else optimizer.state_dict(),
                         'model_args': model_args,
                         'iter_num': iter_num,
                         'best_val_loss': best_val_loss,
@@ -316,7 +316,7 @@ while True:
 
     # forward backward update, with optional gradient accumulation to simulate larger batch size
     # and using the GradScaler if data type is float16
-    if zero1:
+    if zero:
         optimizer.prepare_gradients()
     for micro_step in range(gradient_accumulation_steps):
         if ddp:
@@ -332,12 +332,16 @@ while True:
         X, Y = get_batch('train')
         # backward pass, with gradient scaling if training in fp16
         scaler.scale(loss).backward()
-    if zero1:
+    if zero:
         optimizer.reduce_gradients()
+    # synchronize FP16 overflow flags
+    if zero:
+        optimizer.unscale_gradients_(scaler)
+    elif grad_clip != 0.0:
+        scaler.unscale_(optimizer)
     # clip the gradient
     if grad_clip != 0.0:
-        scaler.unscale_(optimizer)
-        if zero1:
+        if zero:
             optimizer.clip_grad_norm_(grad_clip)
         else:
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)

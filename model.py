@@ -281,9 +281,10 @@ class GPT(nn.Module):
         fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
         use_fused = fused_available and device_type == 'cuda'
         extra_args = dict(fused=True) if use_fused else dict()
-        if zero_stage == 1:
-            from utils.zero import Zero1Optimizer
-            optimizer = Zero1Optimizer(optim_groups, lr=learning_rate, betas=betas, **extra_args)
+        if zero_stage in (1, 2):
+            from utils.zero import Zero1Optimizer, Zero2Optimizer
+            optimizer_cls = Zero1Optimizer if zero_stage == 1 else Zero2Optimizer
+            optimizer = optimizer_cls(optim_groups, lr=learning_rate, betas=betas, **extra_args)
         else:
             optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=betas, **extra_args)
         print(f"using fused AdamW: {use_fused}")
