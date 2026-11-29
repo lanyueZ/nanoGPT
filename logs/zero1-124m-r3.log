@@ -1,0 +1,41 @@
+Overriding config with config/train_zero1_shakespeare.py:
+# CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc_per_node=2 train.py config/train_zero1_shakespeare.py
+exec(open('config/train_single_shakespeare.py').read())
+zero_stage = 1
+out_dir = 'out-zero1-shakespeare-124m'
+wandb_run_name = 'zero1-2gpu'
+
+Overriding config with config/train_zero1_shakespeare.py:
+# CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc_per_node=2 train.py config/train_zero1_shakespeare.py
+exec(open('config/train_single_shakespeare.py').read())
+zero_stage = 1
+out_dir = 'out-zero1-shakespeare-124m'
+wandb_run_name = 'zero1-2gpu'
+
+tokens per iteration will be: 131,072
+parallelism=zero1
+tokens per iteration will be: 131,072
+parallelism=zero1
+Initializing a new model from scratchInitializing a new model from scratch
+
+defaulting to vocab_size of GPT-2 to 50304 (50257 rounded up for efficiency)defaulting to vocab_size of GPT-2 to 50304 (50257 rounded up for efficiency)
+
+number of parameters: 123.59M
+number of parameters: 123.59M
+/home/zly/nanoGPT/train.py:201: FutureWarning: `torch.cuda.amp.GradScaler(args...)` is deprecated. Please use `torch.amp.GradScaler('cuda', args...)` instead.
+  scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
+num decayed parameter tensors: 50, with 124,354,560 parameters
+num non-decayed parameter tensors: 25, with 19,200 parameters
+/home/zly/nanoGPT/train.py:201: FutureWarning: `torch.cuda.amp.GradScaler(args...)` is deprecated. Please use `torch.amp.GradScaler('cuda', args...)` instead.
+  scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
+num decayed parameter tensors: 50, with 124,354,560 parameters
+num non-decayed parameter tensors: 25, with 19,200 parameters
+using fused AdamW: Trueusing fused AdamW: True
+
+step 0: train loss 11.0051, val loss 10.9990
+/home/zly/.venvs/nanogpt/lib/python3.12/site-packages/torch/distributed/c10d_logger.py:83: UserWarning: barrier(): using the device under current context. You can specify `device_id` in `init_process_group` to mute this warning.
+  return func(*args, **kwargs)
+memory_rank=0, peak_allocated_GiB=5.283, peak_reserved_GiB=6.057, last_microbatch_loss=4.6288, memory_rank=1, peak_allocated_GiB=5.283, peak_reserved_GiB=6.057, last_microbatch_loss=4.7252, 
+
+measured_steps=100, mean_step_ms=265.189, tokens_per_s=494259.3 mfu=25.30%
+exit_code=0
