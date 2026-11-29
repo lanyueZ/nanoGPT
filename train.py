@@ -68,6 +68,7 @@ lr_decay_iters = 600000 # should be ~= max_iters per Chinchilla
 min_lr = 6e-5 # minimum learning rate, should be ~= learning_rate/10 per Chinchilla
 # DDP settings
 backend = 'nccl' # 'nccl', 'gloo', etc.
+zero_stage = 0 # 0: single/DDP, 1: optimizer state sharding
 # system
 device = 'cuda' # examples: 'cpu', 'cuda', 'cuda:0', 'cuda:1' etc., or try 'mps' on macbooks
 dtype = 'bfloat16' if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else 'float16' # 'float32', 'bfloat16', or 'float16', the latter will auto implement a GradScaler
@@ -79,14 +80,17 @@ config = {k: globals()[k] for k in config_keys} # will be useful for logging
 # -----------------------------------------------------------------------------
 
 # various inits, derived attributes, I/O setup
-ddp = int(os.environ.get('RANK', -1)) != -1 # is this a ddp run?
-if ddp:
-    init_process_group(backend=backend)
+distributed = int(os.environ.get('RANK', -1)) != -1
+zero1 = zero_stage == 1
+ddp = distributed and not zero1
+if distributed:
     ddp_rank = int(os.environ['RANK'])
     ddp_local_rank = int(os.environ['LOCAL_RANK'])
     ddp_world_size = int(os.environ['WORLD_SIZE'])
-    device = f'cuda:{ddp_local_rank}'
-    torch.cuda.set_device(device)
+    if device.startswith('cuda'):
+        device = f'cuda:{ddp_local_rank}'
+        torch.cuda.set_device(device)
+    init_process_group(backend=backend)
     master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
     seed_offset = ddp_rank # each process gets a different seed
     # world_size number of processes will be training simultaneously, so we can scale
@@ -100,6 +104,7 @@ else:
     ddp_world_size = 1
 tokens_per_iter = gradient_accumulation_steps * ddp_world_size * batch_size * block_size
 print(f"tokens per iteration will be: {tokens_per_iter:,}")
+print(f"parallelism={'zero1' if zero1 else 'ddp' if ddp else 'single'}")
 
 if master_process:
     os.makedirs(out_dir, exist_ok=True)
@@ -196,9 +201,12 @@ model.to(device)
 scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
 
 # optimizer
-optimizer = model.configure_optimizers(weight_decay, learning_rate, (beta1, beta2), device_type)
+optimizer = model.configure_optimizers(weight_decay, learning_rate, (beta1, beta2), device_type, zero_stage)
 if init_from == 'resume':
-    optimizer.load_state_dict(checkpoint['optimizer'])
+    if zero1:
+        optimizer.load_state_dict(torch.load(os.path.join(out_dir, f'optimizer-rank{ddp_rank}.pt'), map_location=device))
+    else:
+        optimizer.load_state_dict(checkpoint['optimizer'])
 checkpoint = None # free up memory
 
 # compile the model
@@ -221,7 +229,7 @@ def estimate_loss():
         for k in range(eval_iters):
             X, Y = get_batch(split)
             with ctx:
-                logits, loss = model(X, Y)
+                logits, loss = raw_model(X, Y)
             losses[k] = loss.item()
         out[split] = losses.mean()
     model.train()
@@ -255,10 +263,12 @@ running_mfu = -1.0
 while True:
 
     if iter_num == 30:
-        torch.cuda.synchronize()
-        if ddp:
+        if device_type == 'cuda':
+            torch.cuda.synchronize()
+        if distributed:
             torch.distributed.barrier()
-        torch.cuda.reset_peak_memory_stats()
+        if device_type == 'cuda':
+            torch.cuda.reset_peak_memory_stats()
         benchmark_t0 = time.perf_counter()
 
     # determine and set the learning rate for this iteration
@@ -267,10 +277,16 @@ while True:
         param_group['lr'] = lr
 
     # evaluate the loss on train/val sets and write checkpoints
-    if iter_num % eval_interval == 0 and master_process:
+    if iter_num % eval_interval == 0 and (master_process or zero1):
         losses = estimate_loss()
-        print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
-        if wandb_log:
+        if zero1:
+            values = torch.stack([losses['train'], losses['val']]).to(device)
+            torch.distributed.all_reduce(values)
+            values /= ddp_world_size
+            losses = dict(zip(('train', 'val'), values.tolist()))
+        if master_process:
+            print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
+        if wandb_log and master_process:
             wandb.log({
                 "iter": iter_num,
                 "train/loss": losses['train'],
@@ -281,21 +297,27 @@ while True:
         if losses['val'] < best_val_loss or always_save_checkpoint:
             best_val_loss = losses['val']
             if iter_num > 0:
-                checkpoint = {
-                    'model': raw_model.state_dict(),
-                    'optimizer': optimizer.state_dict(),
-                    'model_args': model_args,
-                    'iter_num': iter_num,
-                    'best_val_loss': best_val_loss,
-                    'config': config,
-                }
-                print(f"saving checkpoint to {out_dir}")
-                torch.save(checkpoint, os.path.join(out_dir, 'ckpt.pt'))
+                if zero1:
+                    torch.save(optimizer.state_dict(), os.path.join(out_dir, f'optimizer-rank{ddp_rank}.pt'))
+                    torch.distributed.barrier()
+                if master_process:
+                    checkpoint = {
+                        'model': raw_model.state_dict(),
+                        'optimizer': None if zero1 else optimizer.state_dict(),
+                        'model_args': model_args,
+                        'iter_num': iter_num,
+                        'best_val_loss': best_val_loss,
+                        'config': config,
+                    }
+                    print(f"saving checkpoint to {out_dir}")
+                    torch.save(checkpoint, os.path.join(out_dir, 'ckpt.pt'))
     if iter_num == 0 and eval_only:
         break
 
     # forward backward update, with optional gradient accumulation to simulate larger batch size
     # and using the GradScaler if data type is float16
+    if zero1:
+        optimizer.prepare_gradients()
     for micro_step in range(gradient_accumulation_steps):
         if ddp:
             # in DDP training we only need to sync gradients at the last micro step.
@@ -310,10 +332,15 @@ while True:
         X, Y = get_batch('train')
         # backward pass, with gradient scaling if training in fp16
         scaler.scale(loss).backward()
+    if zero1:
+        optimizer.reduce_gradients()
     # clip the gradient
     if grad_clip != 0.0:
         scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        if zero1:
+            optimizer.clip_grad_norm_(grad_clip)
+        else:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
     # step the optimizer and scaler if training in fp16
     scaler.step(optimizer)
     scaler.update()
@@ -322,21 +349,22 @@ while True:
 
     # iter 30~129
     if iter_num == 129:
-        torch.cuda.synchronize()
+        if device_type == 'cuda':
+            torch.cuda.synchronize()
         benchmark_time = time.perf_counter() - benchmark_t0
 
-        peak_allocated  = torch.cuda.max_memory_allocated()
-        peak_reserved = torch.cuda.max_memory_reserved()
+        peak_allocated = torch.cuda.max_memory_allocated() 
+        peak_reserved = torch.cuda.max_memory_reserved() 
 
         last_loss = loss.detach().float().item() * gradient_accumulation_steps
 
 
-        if ddp:
+        if distributed:
             time_tensor = torch.tensor(benchmark_time, dtype=torch.float64, device=device,)
             torch.distributed.all_reduce(time_tensor, op=torch.distributed.ReduceOp.MAX,)
             benchmark_time = time_tensor.item()
 
-        rank = ddp_rank if ddp else 0
+        rank = ddp_rank if distributed else 0
 
         print(f"memory_rank={rank}, "
             f"peak_allocated_GiB={peak_allocated / 2**30:.3f}, "
@@ -377,5 +405,5 @@ while True:
     if iter_num > max_iters:
         break
 
-if ddp:
+if distributed:
     destroy_process_group()
