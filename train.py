@@ -1,6 +1,6 @@
 """
 This training script can be run both on a single gpu in debug mode,
-and also in a larger training run with distributed data parallel (ddp).
+and also with distributed data parallel (DDP) or two-stage GPipe (PP).
 
 To run on a single GPU, example:
 $ python train.py --batch_size=32 --compile=False
@@ -28,6 +28,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.distributed import init_process_group, destroy_process_group
 
 from model import GPTConfig, GPT
+from utils.pipeline_parallel import PipelineParallel, train_step_pipeline_afab, clip_grad_norm_pp_
 
 # -----------------------------------------------------------------------------
 # default config values designed to train a gpt2 (124M) on OpenWebText
@@ -57,6 +58,8 @@ bias = False # do we use bias inside LayerNorm and Linear layers?
 # adamw optimizer
 learning_rate = 6e-4 # max learning rate
 max_iters = 600000 # total number of training iterations
+benchmark_warmup_iters = 30
+benchmark_iters = 100
 weight_decay = 1e-1
 beta1 = 0.9
 beta2 = 0.95
@@ -66,7 +69,10 @@ decay_lr = True # whether to decay the learning rate
 warmup_iters = 2000 # how many steps to warm up for
 lr_decay_iters = 600000 # should be ~= max_iters per Chinchilla
 min_lr = 6e-5 # minimum learning rate, should be ~= learning_rate/10 per Chinchilla
-# DDP settings
+# distributed settings
+parallelism = 'ddp' # torchrun mode: 'ddp' or 'pp'
+pp_split_layer = 0 # 0 splits blocks in half
+pp_recompute = False # true recompute the whole-stage activation 
 backend = 'nccl' # 'nccl', 'gloo', etc.
 # system
 device = 'cuda' # examples: 'cpu', 'cuda', 'cuda:0', 'cuda:1' etc., or try 'mps' on macbooks
@@ -79,26 +85,37 @@ config = {k: globals()[k] for k in config_keys} # will be useful for logging
 # -----------------------------------------------------------------------------
 
 # various inits, derived attributes, I/O setup
-ddp = int(os.environ.get('RANK', -1)) != -1 # is this a ddp run?
-if ddp:
-    init_process_group(backend=backend)
+distributed = int(os.environ.get('RANK', -1)) != -1
+pp = distributed and parallelism == 'pp'
+ddp = distributed and parallelism == 'ddp'
+if pp:
+    if int(os.environ['WORLD_SIZE']) != 2 or n_layer < 2:
+        raise ValueError('gpipe requires two ranks and at least two Transformer blocks')
+
+if distributed:
     ddp_rank = int(os.environ['RANK'])
     ddp_local_rank = int(os.environ['LOCAL_RANK'])
     ddp_world_size = int(os.environ['WORLD_SIZE'])
-    device = f'cuda:{ddp_local_rank}'
-    torch.cuda.set_device(device)
+    if device.startswith('cuda'):
+        device = f'cuda:{ddp_local_rank}'
+        torch.cuda.set_device(device)
+    init_process_group(backend=backend)
     master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
-    seed_offset = ddp_rank # each process gets a different seed
+    seed_offset = ddp_rank if ddp else 0
     # world_size number of processes will be training simultaneously, so we can scale
     # down the desired gradient accumulation iterations per process proportionally
-    assert gradient_accumulation_steps % ddp_world_size == 0
-    gradient_accumulation_steps //= ddp_world_size
+    dp_size = ddp_world_size if ddp else 1
+    assert gradient_accumulation_steps % dp_size == 0
+    gradient_accumulation_steps //= dp_size
 else:
     # if not ddp, we are running on a single gpu, and one process
     master_process = True
     seed_offset = 0
     ddp_world_size = 1
-tokens_per_iter = gradient_accumulation_steps * ddp_world_size * batch_size * block_size
+    ddp_rank = 0
+    dp_size = 1
+tokens_per_iter = gradient_accumulation_steps * dp_size * batch_size * block_size
+print(f"parallelism={parallelism if distributed else 'single'}")
 print(f"tokens per iteration will be: {tokens_per_iter:,}")
 
 if master_process:
@@ -110,6 +127,9 @@ device_type = 'cuda' if 'cuda' in device else 'cpu' # for later use in torch.aut
 # note: float16 data type will automatically use a GradScaler
 ptdtype = {'float32': torch.float32, 'bfloat16': torch.bfloat16, 'float16': torch.float16}[dtype]
 ctx = nullcontext() if device_type == 'cpu' else torch.amp.autocast(device_type=device_type, dtype=ptdtype)
+
+def autocast_context():
+    return nullcontext() if device_type == 'cpu' else torch.amp.autocast(device_type=device_type, dtype=ptdtype)
 
 # poor man's data loader
 data_dir = os.path.join('data', dataset)
@@ -190,7 +210,15 @@ elif init_from.startswith('gpt2'):
 if block_size < model.config.block_size:
     model.crop_block_size(block_size)
     model_args['block_size'] = block_size # so that the checkpoint will have the right value
+if pp:
+    model = PipelineParallel(model, split_layer=pp_split_layer, recompute=pp_recompute)
 model.to(device)
+if pp:
+    model.sync_tied_weights()
+    print(f"pp_rank={ddp_rank}, split_layer={model.split_layer}, "
+          f"recompute={pp_recompute}, parameter_dtype={model.tied_weight.dtype}, "
+          f"logical_params={model.logical_num_params}, "
+          f"local_params={sum(p.numel() for p in model.parameters())}")
 
 # initialize a GradScaler. If enabled=False scaler is a no-op
 scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
@@ -209,7 +237,7 @@ if compile:
 
 # wrap model into DDP container
 if ddp:
-    model = DDP(model, device_ids=[ddp_local_rank])
+    model = DDP(model, device_ids=[ddp_local_rank] if device_type == 'cuda' else None)
 
 # helps estimate an arbitrarily accurate loss over either split using many batches
 @torch.no_grad()
@@ -219,9 +247,16 @@ def estimate_loss():
     for split in ['train', 'val']:
         losses = torch.zeros(eval_iters)
         for k in range(eval_iters):
-            X, Y = get_batch(split)
-            with ctx:
-                logits, loss = model(X, Y)
+            if pp:
+                loss = train_step_pipeline_afab(raw_model, lambda: get_batch(split), 1, batch_size, block_size, autocast_context, forward_only=True)
+                if loss is None:
+                    loss = torch.empty((), device=device)
+                torch.distributed.broadcast(loss, src=1)
+            else:
+                X, Y = get_batch(split)
+                with ctx:
+                    # DDP evaluation is rank-0-only
+                    logits, loss = raw_model(X, Y)
             losses[k] = loss.item()
         out[split] = losses.mean()
     model.train()
@@ -247,18 +282,21 @@ if wandb_log and master_process:
     wandb.init(project=wandb_project, name=wandb_run_name, config=config)
 
 # training loop
-X, Y = get_batch('train') # fetch the very first batch
+if not pp:
+    X, Y = get_batch('train') 
 # t0 = time.time()
 local_iter_num = 0 # number of iterations in the lifetime of this process
 raw_model = model.module if ddp else model # unwrap DDP container if needed
 running_mfu = -1.0
 while True:
 
-    if iter_num == 30:
-        torch.cuda.synchronize()
-        if ddp:
+    if iter_num == benchmark_warmup_iters:
+        if device_type == 'cuda':
+            torch.cuda.synchronize()
+        if distributed:
             torch.distributed.barrier()
-        torch.cuda.reset_peak_memory_stats()
+        if device_type == 'cuda':
+            torch.cuda.reset_peak_memory_stats()
         benchmark_t0 = time.perf_counter()
 
     # determine and set the learning rate for this iteration
@@ -267,10 +305,11 @@ while True:
         param_group['lr'] = lr
 
     # evaluate the loss on train/val sets and write checkpoints
-    if iter_num % eval_interval == 0 and master_process:
+    if iter_num % eval_interval == 0 and (master_process or pp):
         losses = estimate_loss()
-        print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
-        if wandb_log:
+        if master_process:
+            print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
+        if wandb_log and master_process:
             wandb.log({
                 "iter": iter_num,
                 "train/loss": losses['train'],
@@ -280,7 +319,7 @@ while True:
             })
         if losses['val'] < best_val_loss or always_save_checkpoint:
             best_val_loss = losses['val']
-            if iter_num > 0:
+            if iter_num > 0 and not pp:
                 checkpoint = {
                     'model': raw_model.state_dict(),
                     'optimizer': optimizer.state_dict(),
@@ -296,24 +335,27 @@ while True:
 
     # forward backward update, with optional gradient accumulation to simulate larger batch size
     # and using the GradScaler if data type is float16
-    for micro_step in range(gradient_accumulation_steps):
-        if ddp:
-            # in DDP training we only need to sync gradients at the last micro step.
-            # the official way to do this is with model.no_sync() context manager, but
-            # I really dislike that this bloats the code and forces us to repeat code
-            # looking at the source of that context manager, it just toggles this variable
-            model.require_backward_grad_sync = (micro_step == gradient_accumulation_steps - 1)
-        with ctx:
-            logits, loss = model(X, Y)
-            loss = loss / gradient_accumulation_steps # scale the loss to account for gradient accumulation
-        # immediately async prefetch next batch while model is doing the forward pass on the GPU
-        X, Y = get_batch('train')
-        # backward pass, with gradient scaling if training in fp16
-        scaler.scale(loss).backward()
+    if pp:
+        loss = train_step_pipeline_afab(raw_model, lambda: get_batch('train'), gradient_accumulation_steps, batch_size, block_size, autocast_context)
+        raw_model.sync_tied_gradients()
+    else:
+        for micro_step in range(gradient_accumulation_steps):
+            if ddp:
+                # sync ddp gradients only on the last micro-batch
+                model.require_backward_grad_sync = (micro_step == gradient_accumulation_steps - 1)
+            with ctx:
+                logits, loss = model(X, Y)
+                loss = loss / gradient_accumulation_steps
+            # Prefetch while GPU computation is in flight.
+            X, Y = get_batch('train')
+            scaler.scale(loss).backward()
     # clip the gradient
     if grad_clip != 0.0:
         scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        if pp:
+            clip_grad_norm_pp_(raw_model, grad_clip)
+        else:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
     # step the optimizer and scaler if training in fp16
     scaler.step(optimizer)
     scaler.update()
@@ -321,36 +363,38 @@ while True:
     optimizer.zero_grad(set_to_none=True)
 
     # iter 30~129
-    if iter_num == 129:
-        torch.cuda.synchronize()
+    if iter_num == benchmark_warmup_iters + benchmark_iters - 1:
+        if device_type == 'cuda':
+            torch.cuda.synchronize()
         benchmark_time = time.perf_counter() - benchmark_t0
 
-        peak_allocated  = torch.cuda.max_memory_allocated()
+        peak_allocated = torch.cuda.max_memory_allocated() 
         peak_reserved = torch.cuda.max_memory_reserved()
 
-        last_loss = loss.detach().float().item() * gradient_accumulation_steps
+        last_loss = loss.detach().float().item() * (1 if pp else gradient_accumulation_steps) if loss is not None else None
+        last_loss_text = f'{last_loss:.4f}' if last_loss is not None else 'N/A'
 
 
-        if ddp:
+        if distributed:
             time_tensor = torch.tensor(benchmark_time, dtype=torch.float64, device=device,)
             torch.distributed.all_reduce(time_tensor, op=torch.distributed.ReduceOp.MAX,)
             benchmark_time = time_tensor.item()
 
-        rank = ddp_rank if ddp else 0
+        rank = ddp_rank
 
         print(f"memory_rank={rank}, "
             f"peak_allocated_GiB={peak_allocated / 2**30:.3f}, "
             f"peak_reserved_GiB={peak_reserved / 2**30:.3f}, "
-            f"last_microbatch_loss={last_loss:.4f}, ",
+            f"last_microbatch_loss={last_loss_text}, ",
             flush=True,
         )
 
         if master_process:
-            measured_steps = 100
+            measured_steps = benchmark_iters
             measured_tokens = measured_steps * tokens_per_iter
             num_sequences = measured_tokens // block_size
 
-            mfu = raw_model.estimate_mfu(num_sequences, benchmark_time, 835e12, ddp_world_size)
+            mfu = GPT.estimate_mfu(raw_model, num_sequences, benchmark_time, 835e12, ddp_world_size, num_params=raw_model.logical_num_params if pp else None,)
 
             print(f"measured_steps={measured_steps}, "
                 f"mean_step_ms={benchmark_time / measured_steps * 1000:.3f}, "
@@ -377,5 +421,5 @@ while True:
     if iter_num > max_iters:
         break
 
-if ddp:
+if distributed:
     destroy_process_group()
