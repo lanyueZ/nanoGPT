@@ -154,9 +154,14 @@ class GPT(nn.Module):
         The token embeddings would too, except due to the parameter sharing these
         params are actually used as weights in the final layer, so we include them.
         """
-        n_params = sum(p.numel() for p in self.parameters())
+        if hasattr(self, '_zero3_num_params'):
+            # mfu counts the full logical model, not this rank's padded shards
+            n_params, position_params = self._zero3_num_params
+        else:
+            n_params = sum(p.numel() for p in self.parameters())
+            position_params = self.transformer.wpe.weight.numel()
         if non_embedding:
-            n_params -= self.transformer.wpe.weight.numel()
+            n_params -= position_params
         return n_params
 
     def _init_weights(self, module):
@@ -281,7 +286,10 @@ class GPT(nn.Module):
         fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
         use_fused = fused_available and device_type == 'cuda'
         extra_args = dict(fused=True) if use_fused else dict()
-        if zero_stage in (1, 2):
+        if zero_stage == 3:
+            from utils.zero3 import Zero3Optimizer
+            optimizer = Zero3Optimizer(self, optim_groups, lr=learning_rate, betas=betas, **extra_args)
+        elif zero_stage in (1, 2):
             from utils.zero import Zero1Optimizer, Zero2Optimizer
             optimizer_cls = Zero1Optimizer if zero_stage == 1 else Zero2Optimizer
             optimizer = optimizer_cls(optim_groups, lr=learning_rate, betas=betas, **extra_args)
