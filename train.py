@@ -54,6 +54,9 @@ n_head = 12
 n_embd = 768
 dropout = 0.0 # for pretraining 0 is good, for finetuning try 0.1+
 bias = False # do we use bias inside LayerNorm and Linear layers?
+moe_num_experts = 0 # 0: dense, >0: local MoE in every Transformer block
+moe_top_k = 2
+moe_aux_loss_coef = 0.01
 # adamw optimizer
 learning_rate = 6e-4 # max learning rate
 max_iters = 600000 # total number of training iterations
@@ -145,7 +148,9 @@ if os.path.exists(meta_path):
 
 # model init
 model_args = dict(n_layer=n_layer, n_head=n_head, n_embd=n_embd, block_size=block_size,
-                  bias=bias, vocab_size=None, dropout=dropout) # start with model_args from command line
+                  bias=bias, vocab_size=None, dropout=dropout,
+                  moe_num_experts=moe_num_experts, moe_top_k=moe_top_k,
+                  moe_aux_loss_coef=moe_aux_loss_coef) # start with model_args from command line
 if init_from == 'scratch':
     # init a new model from scratch
     print("Initializing a new model from scratch")
@@ -165,6 +170,9 @@ elif init_from == 'resume':
     # the rest of the attributes (e.g. dropout) can stay as desired from command line
     for k in ['n_layer', 'n_head', 'n_embd', 'block_size', 'bias', 'vocab_size']:
         model_args[k] = checkpoint_model_args[k]
+    # old dense checkpoints do not have MoE fields
+    for k, default in [('moe_num_experts', 0), ('moe_top_k', 2), ('moe_aux_loss_coef', 0.01)]:
+        model_args[k] = checkpoint_model_args.get(k, default)
     # create the model
     gptconf = GPTConfig(**model_args)
     model = GPT(gptconf)
@@ -184,7 +192,7 @@ elif init_from.startswith('gpt2'):
     override_args = dict(dropout=dropout)
     model = GPT.from_pretrained(init_from, override_args)
     # read off the created config params, so we can store them into checkpoint correctly
-    for k in ['n_layer', 'n_head', 'n_embd', 'block_size', 'bias', 'vocab_size']:
+    for k in ['n_layer', 'n_head', 'n_embd', 'block_size', 'bias', 'vocab_size', 'moe_num_experts', 'moe_top_k', 'moe_aux_loss_coef']:
         model_args[k] = getattr(model.config, k)
 # crop down the model block size if desired, using model surgery
 if block_size < model.config.block_size:
@@ -218,12 +226,17 @@ def estimate_loss():
     model.eval()
     for split in ['train', 'val']:
         losses = torch.zeros(eval_iters)
+        aux_losses = torch.zeros(eval_iters)
         for k in range(eval_iters):
             X, Y = get_batch(split)
             with ctx:
-                logits, loss = model(X, Y)
+                # evaluation is only for rank0
+                evaluation_model = model.module if ddp else model
+                logits, loss, aux_loss = evaluation_model(X, Y, return_loss_components=True)
             losses[k] = loss.item()
+            aux_losses[k] = aux_loss.item()
         out[split] = losses.mean()
+        out[split + '_aux'] = aux_losses.mean()
     model.train()
     return out
 
@@ -252,9 +265,10 @@ X, Y = get_batch('train') # fetch the very first batch
 local_iter_num = 0 # number of iterations in the lifetime of this process
 raw_model = model.module if ddp else model # unwrap DDP container if needed
 running_mfu = -1.0
+benchmark_start_iter = max(30, iter_num) # resume may begin inside the measurement window
 while True:
 
-    if iter_num == 30:
+    if iter_num == benchmark_start_iter:
         torch.cuda.synchronize()
         if ddp:
             torch.distributed.barrier()
@@ -270,11 +284,15 @@ while True:
     if iter_num % eval_interval == 0 and master_process:
         losses = estimate_loss()
         print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
+        if raw_model.config.moe_num_experts:
+            print(f"router auxiliary loss: train {losses['train_aux']:.4f}, val {losses['val_aux']:.4f}")
         if wandb_log:
             wandb.log({
                 "iter": iter_num,
                 "train/loss": losses['train'],
                 "val/loss": losses['val'],
+                "train/router_aux_loss": losses['train_aux'],
+                "val/router_aux_loss": losses['val_aux'],
                 "lr": lr,
                 "mfu": running_mfu*100, # convert to percentage
             })
@@ -304,7 +322,8 @@ while True:
             # looking at the source of that context manager, it just toggles this variable
             model.require_backward_grad_sync = (micro_step == gradient_accumulation_steps - 1)
         with ctx:
-            logits, loss = model(X, Y)
+            logits, ce_loss, aux_loss = model(X, Y, return_loss_components=True)
+            loss = ce_loss + raw_model.config.moe_aux_loss_coef * aux_loss
             loss = loss / gradient_accumulation_steps # scale the loss to account for gradient accumulation
         # immediately async prefetch next batch while model is doing the forward pass on the GPU
         X, Y = get_batch('train')
@@ -322,11 +341,12 @@ while True:
 
     # iter 30~129
     if iter_num == 129:
-        torch.cuda.synchronize()
+        if device_type == 'cuda':
+            torch.cuda.synchronize()
         benchmark_time = time.perf_counter() - benchmark_t0
 
-        peak_allocated  = torch.cuda.max_memory_allocated()
-        peak_reserved = torch.cuda.max_memory_reserved()
+        peak_allocated = torch.cuda.max_memory_allocated() 
+        peak_reserved = torch.cuda.max_memory_reserved() 
 
         last_loss = loss.detach().float().item() * gradient_accumulation_steps
 
@@ -344,9 +364,12 @@ while True:
             f"last_microbatch_loss={last_loss:.4f}, ",
             flush=True,
         )
+        if raw_model.config.moe_num_experts:
+            print(f"rank={rank}, last_microbatch_ce={ce_loss.detach().float().item():.4f}, "
+                  f"last_microbatch_aux={aux_loss.detach().float().item():.4f}")
 
         if master_process:
-            measured_steps = 100
+            measured_steps = 130 - benchmark_start_iter
             measured_tokens = measured_steps * tokens_per_iter
             num_sequences = measured_tokens // block_size
 
@@ -357,6 +380,11 @@ while True:
                 f"tokens_per_s={measured_tokens / benchmark_time:.1f}",
                 f"mfu={mfu * 100:.2f}%",
             )
+
+    if iter_num % log_interval == 0 and master_process and raw_model.config.moe_num_experts:
+        print(f"iter {iter_num}: ce {ce_loss.detach().float().item():.4f}, "
+              f"aux {aux_loss.detach().float().item():.4f}, "
+              f"total {(loss.detach().float() * gradient_accumulation_steps).item():.4f}")
 
     # timing and logging
     # t1 = time.time()

@@ -91,6 +91,48 @@ class MLP(nn.Module):
         x = self.dropout(x)
         return x
 
+class MoE(nn.Module):
+    """
+    top-k routing with nanoGPT MLP experts. 
+    local MoE where every expert lives on the same device
+    reference: https://github.com/huggingface/transformers/blob/v4.44.2/src/transformers/models/mixtral/modeling_mixtral.py
+    """
+
+    def __init__(self, config):
+        super().__init__()
+        self.num_experts = config.moe_num_experts
+        self.top_k = config.moe_top_k
+        self.gate = nn.Linear(config.n_embd, self.num_experts, bias=False)
+        self.experts = nn.ModuleList([MLP(config) for _ in range(self.num_experts)])
+
+    def forward(self, x, token_mask=None):
+        shape = x.shape
+        tokens = x.reshape(-1, shape[-1]) # [B*T, C]
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            router_probs = F.softmax(F.linear(tokens.float(), self.gate.weight.float()), dim=-1)
+        weights, selected = torch.topk(router_probs, self.top_k, dim=-1) # [B*T, K]
+        # skip top-1
+        if self.top_k > 1:
+            weights = weights / weights.sum(dim=-1, keepdim=True)
+
+        output = torch.zeros_like(tokens)
+        for expert_id, expert in enumerate(self.experts):
+            token_ids, slots = torch.where(selected == expert_id)
+            expert_output = expert(tokens[token_ids])
+            weighted_output = expert_output * weights[token_ids, slots, None].to(expert_output.dtype)
+            output = output.index_add(0, token_ids, weighted_output.to(output.dtype))
+
+        # switch-style E * sum_e(f_e * p_e)
+        # f counts assignments / (valid_tokens * K)
+        valid = (torch.ones_like(selected[:, 0], dtype=torch.float32) if token_mask is None else token_mask.reshape(-1).to(dtype=torch.float32))
+        count = valid.sum().clamp_min(1)
+        assignments = F.one_hot(selected, self.num_experts).float()
+        fractions = (assignments * valid[:, None, None]).sum(dim=(0, 1)) / (count * self.top_k)# undifferentiatable
+        mean_probs = (router_probs * valid[:, None]).sum(dim=0) / count
+        aux_loss = self.num_experts * (fractions * mean_probs).sum()
+        return output.reshape(shape), aux_loss
+
+
 class Block(nn.Module):
 
     def __init__(self, config):
@@ -98,11 +140,18 @@ class Block(nn.Module):
         self.ln_1 = LayerNorm(config.n_embd, bias=config.bias)
         self.attn = CausalSelfAttention(config)
         self.ln_2 = LayerNorm(config.n_embd, bias=config.bias)
-        self.mlp = MLP(config)
+        self.mlp = MoE(config) if config.moe_num_experts else MLP(config)
 
-    def forward(self, x):
+    def forward(self, x, return_aux_loss=False, token_mask=None):
         x = x + self.attn(self.ln_1(x))
-        x = x + self.mlp(self.ln_2(x))
+        if isinstance(self.mlp, MoE):
+            hidden, aux_loss = self.mlp(self.ln_2(x), token_mask)
+            x = x + hidden
+        else:
+            x = x + self.mlp(self.ln_2(x))
+            aux_loss = x.new_zeros((), dtype=torch.float32)
+        if return_aux_loss:
+            return x, aux_loss
         return x
 
 @dataclass
@@ -114,6 +163,10 @@ class GPTConfig:
     n_embd: int = 768
     dropout: float = 0.0
     bias: bool = True # True: bias in Linears and LayerNorms, like GPT-2. False: a bit better and faster
+    moe_num_experts: int = 0 # 0 keeps the original dense MLP
+    moe_top_k: int = 2
+    moe_aux_loss_coef: float = 0.01
+
 
 class GPT(nn.Module):
 
@@ -167,7 +220,9 @@ class GPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, idx, targets=None):
+    def forward(self, idx, targets=None, return_loss_components=False):
+        # Default: (logits, CE + coefficient * auxiliary loss), compatible with
+        # nanoGPT callers. Training can request (logits, CE, unscaled auxiliary).
         device = idx.device
         b, t = idx.size()
         assert t <= self.config.block_size, f"Cannot forward sequence of length {t}, block size is only {self.config.block_size}"
@@ -177,8 +232,12 @@ class GPT(nn.Module):
         tok_emb = self.transformer.wte(idx) # token embeddings of shape (b, t, n_embd)
         pos_emb = self.transformer.wpe(pos) # position embeddings of shape (t, n_embd)
         x = self.transformer.drop(tok_emb + pos_emb)
+        aux_loss = x.new_zeros((), dtype=torch.float32)
+        token_mask = targets != -1 if targets is not None else None
         for block in self.transformer.h:
-            x = block(x)
+            x, layer_aux_loss = block(x, return_aux_loss=True, token_mask=token_mask)
+            # add each layer's auxiliary loss to the objective as in Switch.
+            aux_loss = aux_loss + layer_aux_loss
         x = self.transformer.ln_f(x)
 
         if targets is not None:
@@ -190,6 +249,10 @@ class GPT(nn.Module):
             logits = self.lm_head(x[:, [-1], :]) # note: using list [-1] to preserve the time dim
             loss = None
 
+        if return_loss_components:
+            return logits, loss, aux_loss
+        if loss is not None:
+            loss = loss + self.config.moe_aux_loss_coef * aux_loss
         return logits, loss
 
     def crop_block_size(self, block_size):
@@ -292,6 +355,11 @@ class GPT(nn.Module):
         # see PaLM paper Appendix B as ref: https://arxiv.org/abs/2204.02311
         N = self.get_num_params()
         cfg = self.config
+        if cfg.moe_num_experts:
+            # approximation of active parameters
+            expert_params = sum(p.numel() for block in self.transformer.h
+                                for expert in block.mlp.experts for p in expert.parameters())
+            N -= expert_params * (1 - cfg.moe_top_k / cfg.moe_num_experts)
         L, H, Q, T = cfg.n_layer, cfg.n_head, cfg.n_embd//cfg.n_head, cfg.block_size
         flops_per_token = 6*N + 12*L*H*Q*T
         flops_per_fwdbwd = flops_per_token * T
