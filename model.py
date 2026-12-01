@@ -102,18 +102,32 @@ class MoE(nn.Module):
         super().__init__()
         self.num_experts = config.moe_num_experts
         self.top_k = config.moe_top_k
+        assert 1 <= self.top_k <= self.num_experts
         self.gate = nn.Linear(config.n_embd, self.num_experts, bias=False)
         self.experts = nn.ModuleList([MLP(config) for _ in range(self.num_experts)])
+
+    def route(self, tokens):
+        # shared by local MoE and EP
+        with torch.autocast(device_type=tokens.device.type, enabled=False):
+            router_probs = F.softmax(F.linear(tokens.float(), self.gate.weight.float()), dim=-1)
+        weights, selected = torch.topk(router_probs, self.top_k, dim=-1) # [B*T, K]
+        # keep the original probability for top-1
+        if self.top_k > 1:
+            weights = weights / weights.sum(dim=-1, keepdim=True)
+        return router_probs, weights, selected
+
+    def load_balance_loss(self, router_probs, selected, token_mask):
+        valid = (torch.ones_like(selected[:, 0], dtype=torch.float32) if token_mask is None else token_mask.reshape(-1).to(dtype=torch.float32))
+        count = valid.sum().clamp_min(1)
+        assignments = F.one_hot(selected, self.num_experts).float()
+        fractions = (assignments * valid[:, None, None]).sum(dim=(0, 1)) / (count * self.top_k)
+        mean_probs = (router_probs * valid[:, None]).sum(dim=0) / count
+        return self.num_experts * (fractions * mean_probs).sum()
 
     def forward(self, x, token_mask=None):
         shape = x.shape
         tokens = x.reshape(-1, shape[-1]) # [B*T, C]
-        with torch.autocast(device_type=x.device.type, enabled=False):
-            router_probs = F.softmax(F.linear(tokens.float(), self.gate.weight.float()), dim=-1)
-        weights, selected = torch.topk(router_probs, self.top_k, dim=-1) # [B*T, K]
-        # skip top-1
-        if self.top_k > 1:
-            weights = weights / weights.sum(dim=-1, keepdim=True)
+        router_probs, weights, selected = self.route(tokens)
 
         output = torch.zeros_like(tokens)
         for expert_id, expert in enumerate(self.experts):
@@ -122,14 +136,7 @@ class MoE(nn.Module):
             weighted_output = expert_output * weights[token_ids, slots, None].to(expert_output.dtype)
             output = output.index_add(0, token_ids, weighted_output.to(output.dtype))
 
-        # switch-style E * sum_e(f_e * p_e)
-        # f counts assignments / (valid_tokens * K)
-        valid = (torch.ones_like(selected[:, 0], dtype=torch.float32) if token_mask is None else token_mask.reshape(-1).to(dtype=torch.float32))
-        count = valid.sum().clamp_min(1)
-        assignments = F.one_hot(selected, self.num_experts).float()
-        fractions = (assignments * valid[:, None, None]).sum(dim=(0, 1)) / (count * self.top_k)# undifferentiatable
-        mean_probs = (router_probs * valid[:, None]).sum(dim=0) / count
-        aux_loss = self.num_experts * (fractions * mean_probs).sum()
+        aux_loss = self.load_balance_loss(router_probs, selected, token_mask)
         return output.reshape(shape), aux_loss
 
 
@@ -207,7 +214,7 @@ class GPT(nn.Module):
         The token embeddings would too, except due to the parameter sharing these
         params are actually used as weights in the final layer, so we include them.
         """
-        n_params = sum(p.numel() for p in self.parameters())
+        n_params = getattr(self, '_ep_num_params', sum(p.numel() for p in self.parameters()))
         if non_embedding:
             n_params -= self.transformer.wpe.weight.numel()
         return n_params
@@ -357,8 +364,10 @@ class GPT(nn.Module):
         cfg = self.config
         if cfg.moe_num_experts:
             # approximation of active parameters
-            expert_params = sum(p.numel() for block in self.transformer.h
-                                for expert in block.mlp.experts for p in expert.parameters())
+            expert_params = getattr(self, '_ep_expert_params', None)
+            if expert_params is None:
+                expert_params = sum(p.numel() for block in self.transformer.h
+                                    for expert in block.mlp.experts for p in expert.parameters())
             N -= expert_params * (1 - cfg.moe_top_k / cfg.moe_num_experts)
         L, H, Q, T = cfg.n_layer, cfg.n_head, cfg.n_embd//cfg.n_head, cfg.block_size
         flops_per_token = 6*N + 12*L*H*Q*T

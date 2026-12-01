@@ -28,6 +28,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.distributed import init_process_group, destroy_process_group
 
 from model import GPTConfig, GPT
+from utils import expert_parallel as ep_utils
 
 # -----------------------------------------------------------------------------
 # default config values designed to train a gpt2 (124M) on OpenWebText
@@ -71,6 +72,8 @@ lr_decay_iters = 600000 # should be ~= max_iters per Chinchilla
 min_lr = 6e-5 # minimum learning rate, should be ~= learning_rate/10 per Chinchilla
 # DDP settings
 backend = 'nccl' # 'nccl', 'gloo', etc.
+parallelism = 'ddp' # 'ddp' or 'ep'
+ep_size = 1 #  expert-DP size is W / EP
 # system
 device = 'cuda' # examples: 'cpu', 'cuda', 'cuda:0', 'cuda:1' etc., or try 'mps' on macbooks
 dtype = 'bfloat16' if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else 'float16' # 'float32', 'bfloat16', or 'float16', the latter will auto implement a GradScaler
@@ -82,14 +85,17 @@ config = {k: globals()[k] for k in config_keys} # will be useful for logging
 # -----------------------------------------------------------------------------
 
 # various inits, derived attributes, I/O setup
-ddp = int(os.environ.get('RANK', -1)) != -1 # is this a ddp run?
-if ddp:
-    init_process_group(backend=backend)
+distributed = int(os.environ.get('RANK', -1)) != -1
+ep = parallelism == 'ep'
+ddp = distributed and not ep
+if distributed:
     ddp_rank = int(os.environ['RANK'])
     ddp_local_rank = int(os.environ['LOCAL_RANK'])
     ddp_world_size = int(os.environ['WORLD_SIZE'])
-    device = f'cuda:{ddp_local_rank}'
-    torch.cuda.set_device(device)
+    if device.startswith('cuda'):
+        device = f'cuda:{ddp_local_rank}'
+        torch.cuda.set_device(device)
+    init_process_group(backend=backend)
     master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
     seed_offset = ddp_rank # each process gets a different seed
     # world_size number of processes will be training simultaneously, so we can scale
@@ -101,6 +107,11 @@ else:
     master_process = True
     seed_offset = 0
     ddp_world_size = 1
+    ddp_rank = 0
+ep_groups = ep_utils.create_expert_parallel_groups(ep_size) if ep else None
+if ep:
+    print(f'rank={ddp_rank}, EP={ep_groups.ep_size}, ep_rank={ep_groups.ep_rank}, '
+          f'expert-DP={ep_groups.expert_dp_size}, replica={ep_groups.expert_dp_rank}')
 tokens_per_iter = gradient_accumulation_steps * ddp_world_size * batch_size * block_size
 print(f"tokens per iteration will be: {tokens_per_iter:,}")
 
@@ -112,7 +123,7 @@ torch.backends.cudnn.allow_tf32 = True # allow tf32 on cudnn
 device_type = 'cuda' if 'cuda' in device else 'cpu' # for later use in torch.autocast
 # note: float16 data type will automatically use a GradScaler
 ptdtype = {'float32': torch.float32, 'bfloat16': torch.bfloat16, 'float16': torch.float16}[dtype]
-ctx = nullcontext() if device_type == 'cpu' else torch.amp.autocast(device_type=device_type, dtype=ptdtype)
+ctx = nullcontext() if dtype == 'float32' else torch.amp.autocast(device_type=device_type, dtype=ptdtype)
 
 # poor man's data loader
 data_dir = os.path.join('data', dataset)
@@ -164,7 +175,7 @@ elif init_from == 'resume':
     print(f"Resuming training from {out_dir}")
     # resume training from a checkpoint.
     ckpt_path = os.path.join(out_dir, 'ckpt.pt')
-    checkpoint = torch.load(ckpt_path, map_location=device)
+    checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
     checkpoint_model_args = checkpoint['model_args']
     # force these config attributes to be equal otherwise we can't even resume training
     # the rest of the attributes (e.g. dropout) can stay as desired from command line
@@ -176,14 +187,15 @@ elif init_from == 'resume':
     # create the model
     gptconf = GPTConfig(**model_args)
     model = GPT(gptconf)
-    state_dict = checkpoint['model']
+    state_dict = checkpoint.get('model')
     # fix the keys of the state dictionary :(
     # honestly no idea how checkpoints sometimes get this prefix, have to debug more
     unwanted_prefix = '_orig_mod.'
-    for k,v in list(state_dict.items()):
-        if k.startswith(unwanted_prefix):
-            state_dict[k[len(unwanted_prefix):]] = state_dict.pop(k)
-    model.load_state_dict(state_dict)
+    if not ep:
+        for k,v in list(state_dict.items()):
+            if k.startswith(unwanted_prefix):
+                state_dict[k[len(unwanted_prefix):]] = state_dict.pop(k)
+        model.load_state_dict(state_dict)
     iter_num = checkpoint['iter_num']
     best_val_loss = checkpoint['best_val_loss']
 elif init_from.startswith('gpt2'):
@@ -199,14 +211,22 @@ if block_size < model.config.block_size:
     model.crop_block_size(block_size)
     model_args['block_size'] = block_size # so that the checkpoint will have the right value
 model.to(device)
+if ep:
+    model = ep_utils.convert_to_expert_parallel(model, ep_groups)
+    print(f'rank={ddp_rank}, logical_params={model.get_num_params(False)}, '
+          f'local_params={sum(p.numel() for p in model.parameters())}')
 
 # initialize a GradScaler. If enabled=False scaler is a no-op
 scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
 
 # optimizer
 optimizer = model.configure_optimizers(weight_decay, learning_rate, (beta1, beta2), device_type)
+resume_ep_state = None
 if init_from == 'resume':
-    optimizer.load_state_dict(checkpoint['optimizer'])
+    if ep:
+        resume_ep_state = ep_utils.load_checkpoint(out_dir, checkpoint, model, optimizer, scaler, ep_groups)
+    else:
+        optimizer.load_state_dict(checkpoint['optimizer'])
 checkpoint = None # free up memory
 
 # compile the model
@@ -235,6 +255,12 @@ def estimate_loss():
                 logits, loss, aux_loss = evaluation_model(X, Y, return_loss_components=True)
             losses[k] = loss.item()
             aux_losses[k] = aux_loss.item()
+        if ep:
+            # every EP rank must enter in every forward
+            stats = torch.stack((losses.mean(), aux_losses.mean())).to(device)
+            torch.distributed.all_reduce(stats, group=ep_groups.dp_group)
+            stats /= ddp_world_size
+            losses, aux_losses = stats[0].cpu().view(1), stats[1].cpu().view(1)
         out[split] = losses.mean()
         out[split + '_aux'] = aux_losses.mean()
     model.train()
@@ -260,7 +286,15 @@ if wandb_log and master_process:
     wandb.init(project=wandb_project, name=wandb_run_name, config=config)
 
 # training loop
-X, Y = get_batch('train') # fetch the very first batch
+skip_resume_eval = resume_ep_state is not None and not eval_only
+if resume_ep_state is not None:
+    # Constructors and conversion consume random numbers. Restore only now.
+    # The prefetched batch belongs to the NEXT update and is part of the save.
+    ep_utils.restore_rng(resume_ep_state['rng'])
+    X, Y = (value.to(device) for value in resume_ep_state['extra']['next_batch'])
+    resume_ep_state = None
+else:
+    X, Y = get_batch('train')
 # t0 = time.time()
 local_iter_num = 0 # number of iterations in the lifetime of this process
 raw_model = model.module if ddp else model # unwrap DDP container if needed
@@ -270,7 +304,7 @@ while True:
 
     if iter_num == benchmark_start_iter:
         torch.cuda.synchronize()
-        if ddp:
+        if distributed:
             torch.distributed.barrier()
         torch.cuda.reset_peak_memory_stats()
         benchmark_t0 = time.perf_counter()
@@ -281,12 +315,14 @@ while True:
         param_group['lr'] = lr
 
     # evaluate the loss on train/val sets and write checkpoints
-    if iter_num % eval_interval == 0 and master_process:
+    # restored checkpoint was saved after this step's evaluation
+    if iter_num % eval_interval == 0 and (master_process or ep) and not skip_resume_eval:
         losses = estimate_loss()
-        print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
-        if raw_model.config.moe_num_experts:
+        if master_process:
+            print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
+        if master_process and raw_model.config.moe_num_experts:
             print(f"router auxiliary loss: train {losses['train_aux']:.4f}, val {losses['val_aux']:.4f}")
-        if wandb_log:
+        if wandb_log and master_process:
             wandb.log({
                 "iter": iter_num,
                 "train/loss": losses['train'],
@@ -298,7 +334,14 @@ while True:
             })
         if losses['val'] < best_val_loss or always_save_checkpoint:
             best_val_loss = losses['val']
-            if iter_num > 0:
+            if iter_num > 0 and ep:
+                ep_utils.save_checkpoint(out_dir, raw_model, optimizer, scaler, ep_groups,
+                    {'model_args': model_args, 'iter_num': iter_num,
+                     'best_val_loss': best_val_loss, 'config': config},
+                    {'next_batch': (X.cpu(), Y.cpu())})
+                if master_process:
+                    print(f'saved EP checkpoint at step {iter_num} to {out_dir}')
+            elif iter_num > 0:
                 checkpoint = {
                     'model': raw_model.state_dict(),
                     'optimizer': optimizer.state_dict(),
@@ -311,6 +354,7 @@ while True:
                 torch.save(checkpoint, os.path.join(out_dir, 'ckpt.pt'))
     if iter_num == 0 and eval_only:
         break
+    skip_resume_eval = False
 
     # forward backward update, with optional gradient accumulation to simulate larger batch size
     # and using the GradScaler if data type is float16
@@ -329,13 +373,25 @@ while True:
         X, Y = get_batch('train')
         # backward pass, with gradient scaling if training in fp16
         scaler.scale(loss).backward()
+    if ep:
+        ep_utils.synchronize_gradients(raw_model, ep_groups)
     # clip the gradient
-    if grad_clip != 0.0:
+    if grad_clip != 0.0 or ep:
         scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+    finite = ep_utils.gradients_finite(raw_model, ep_groups) if ep else True
+    if grad_clip != 0.0:
+        if ep:
+            ep_utils.clip_grad_norm_(raw_model, grad_clip, ep_groups)
+        else:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
     # step the optimizer and scaler if training in fp16
-    scaler.step(optimizer)
-    scaler.update()
+    if ep:
+        ep_utils.step_optimizer(optimizer, scaler, finite)
+        if not finite and master_process:
+            print(f'iter {iter_num}: skipping update due to nonfinite gradients')
+    else:
+        scaler.step(optimizer)
+        scaler.update()
     # flush the gradients as soon as we can, no need for this memory anymore
     optimizer.zero_grad(set_to_none=True)
 
@@ -351,12 +407,12 @@ while True:
         last_loss = loss.detach().float().item() * gradient_accumulation_steps
 
 
-        if ddp:
+        if distributed:
             time_tensor = torch.tensor(benchmark_time, dtype=torch.float64, device=device,)
             torch.distributed.all_reduce(time_tensor, op=torch.distributed.ReduceOp.MAX,)
             benchmark_time = time_tensor.item()
 
-        rank = ddp_rank if ddp else 0
+        rank = ddp_rank
 
         print(f"memory_rank={rank}, "
             f"peak_allocated_GiB={peak_allocated / 2**30:.3f}, "
@@ -405,5 +461,5 @@ while True:
     if iter_num > max_iters:
         break
 
-if ddp:
+if distributed:
     destroy_process_group()
